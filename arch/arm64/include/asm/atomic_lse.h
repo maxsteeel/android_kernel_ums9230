@@ -15,6 +15,7 @@ static inline void __lse_atomic_##op(int i, atomic_t *v)			\
 {									\
 	asm volatile(							\
 	__LSE_PREAMBLE							\
+"       prfm    pstl1strm, %[v]\n"			\
 "	" #asm_op "	%w[i], %[v]\n"					\
 	: [v] "+Q" (v->counter)				\
 	: [i] "r" (i));							\
@@ -39,6 +40,7 @@ static inline int __lse_atomic_fetch_##op##name(int i, atomic_t *v)	\
 										\
 	asm volatile(							\
 	__LSE_PREAMBLE							\
+"       prfm    pstl1strm, %[v]\n"			\
 "       " #asm_op #mb " %w[i], %w[old], %[v]"				\
 	: [v] "+Q" (v->counter),				\
 	  [old] "=r" (old)		\
@@ -75,21 +77,31 @@ ATOMIC_FETCH_OP_SUB(        )
 
 #undef ATOMIC_FETCH_OP_SUB
 
-#define ATOMIC_OP_ADD_SUB_RETURN(name)					\
+#define ATOMIC_OP_ADD_SUB_RETURN(name, mb, cl...)			\
 static inline int __lse_atomic_add_return##name(int i, atomic_t *v)	\
 {									\
-	return __lse_atomic_fetch_add##name(i, v) + i;			\
+	u32 tmp;							\
+									\
+	asm volatile(							\
+	__LSE_PREAMBLE							\
+	"	ldadd" #mb "	%w[i], %w[tmp], %[v]\n"			\
+	"	add	%w[i], %w[i], %w[tmp]"				\
+	: [i] "+r" (i), [v] "+Q" (v->counter), [tmp] "=&r" (tmp)	\
+	: "r" (v)							\
+	: cl);								\
+									\
+	return i;							\
 }									\
 									\
 static inline int __lse_atomic_sub_return##name(int i, atomic_t *v)	\
 {									\
-	return __lse_atomic_fetch_sub(i, v) - i;			\
+	return __lse_atomic_add_return##name(-i, v);			\
 }
 
-ATOMIC_OP_ADD_SUB_RETURN(_relaxed)
-ATOMIC_OP_ADD_SUB_RETURN(_acquire)
-ATOMIC_OP_ADD_SUB_RETURN(_release)
-ATOMIC_OP_ADD_SUB_RETURN(        )
+ATOMIC_OP_ADD_SUB_RETURN(_relaxed,   )
+ATOMIC_OP_ADD_SUB_RETURN(_acquire,  a, "memory")
+ATOMIC_OP_ADD_SUB_RETURN(_release,  l, "memory")
+ATOMIC_OP_ADD_SUB_RETURN(        , al, "memory")
 
 #undef ATOMIC_OP_ADD_SUB_RETURN
 
@@ -129,6 +141,7 @@ static inline void __lse_atomic64_##op(s64 i, atomic64_t *v)		\
 {									\
 	asm volatile(							\
 	__LSE_PREAMBLE							\
+"       prfm    pstl1strm, %[v]\n"			\
 "	" #asm_op "	%[i], %[v]\n"					\
 	: [v] "+Q" (v->counter)				\
 	: [i] "r" (i));							\
@@ -153,6 +166,7 @@ static inline long __lse_atomic64_fetch_##op##name(s64 i, atomic64_t *v)\
 										\
 	asm volatile(							\
 	__LSE_PREAMBLE							\
+"       prfm    pstl1strm, %[v]\n"			\
 "       " #asm_op #mb " %[i], %[old], %[v]"				\
 	: [v] "+Q" (v->counter),				\
 	  [old] "=r" (old)		\
@@ -189,21 +203,31 @@ ATOMIC64_FETCH_OP_SUB(        )
 
 #undef ATOMIC64_FETCH_OP_SUB
 
-#define ATOMIC64_OP_ADD_SUB_RETURN(name)				\
+#define ATOMIC64_OP_ADD_SUB_RETURN(name, mb, cl...)			\
 static inline long __lse_atomic64_add_return##name(s64 i, atomic64_t *v)\
 {									\
-	return __lse_atomic64_fetch_add##name(i, v) + i;		\
+	unsigned long tmp;						\
+									\
+	asm volatile(							\
+	__LSE_PREAMBLE							\
+	"	ldadd" #mb "	%[i], %x[tmp], %[v]\n"			\
+	"	add	%[i], %[i], %x[tmp]"				\
+	: [i] "+r" (i), [v] "+Q" (v->counter), [tmp] "=&r" (tmp)	\
+	: "r" (v)							\
+	: cl);								\
+									\
+	return i;							\
 }									\
 									\
 static inline long __lse_atomic64_sub_return##name(s64 i, atomic64_t *v)\
 {									\
-	return __lse_atomic64_fetch_sub##name(i, v) - i;		\
+	return __lse_atomic64_add_return##name(-i, v);			\
 }
 
-ATOMIC64_OP_ADD_SUB_RETURN(_relaxed)
-ATOMIC64_OP_ADD_SUB_RETURN(_acquire)
-ATOMIC64_OP_ADD_SUB_RETURN(_release)
-ATOMIC64_OP_ADD_SUB_RETURN(        )
+ATOMIC64_OP_ADD_SUB_RETURN(_relaxed,   )
+ATOMIC64_OP_ADD_SUB_RETURN(_acquire,  a, "memory")
+ATOMIC64_OP_ADD_SUB_RETURN(_release,  l, "memory")
+ATOMIC64_OP_ADD_SUB_RETURN(        , al, "memory")
 
 #undef ATOMIC64_OP_ADD_SUB_RETURN
 
@@ -244,6 +268,7 @@ static inline s64 __lse_atomic64_dec_if_positive(atomic64_t *v)
 
 	asm volatile(
 	__LSE_PREAMBLE
+	"       prfm    pstl1strm, %[v]\n"
 	"1:	ldr	%x[tmp], %[v]\n"
 	"	subs	%[ret], %x[tmp], #1\n"
 	"	b.lt	2f\n"
@@ -272,10 +297,11 @@ __lse__cmpxchg_case_##name##sz(volatile void *ptr,			\
 									\
 	asm volatile(							\
 	__LSE_PREAMBLE							\
+	"  prfm    pstl1strm, %[v]\n"			\
 	"	mov	%" #w "[tmp], %" #w "[old]\n"			\
 	"	cas" #mb #sfx "\t%" #w "[tmp], %" #w "[new], %[v]\n"	\
 	"	mov	%" #w "[ret], %" #w "[tmp]"			\
-	: [ret] "+r" (x0), [v] "+Q" (*(u##sz *)ptr),			\
+	: [ret] "+r" (x0), [v] "+Q" (*(unsigned long *)ptr),		\
 	  [tmp] "=&r" (tmp)						\
 	: [old] "r" (x1), [new] "r" (x2)				\
 	: cl);								\
@@ -320,6 +346,7 @@ __lse__cmpxchg_double##name(unsigned long old1,				\
 									\
 	asm volatile(							\
 	__LSE_PREAMBLE							\
+	"  prfm    pstl1strm, %[v]\n"			\
 	"	casp" #mb "\t%[old1], %[old2], %[new1], %[new2], %[v]\n"\
 	"	eor	%[old1], %[old1], %[oldval1]\n"			\
 	"	eor	%[old2], %[old2], %[oldval2]\n"			\
