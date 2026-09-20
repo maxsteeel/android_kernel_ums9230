@@ -32,6 +32,13 @@ config MQ_IOSCHED_SSG_CGROUP
 	---help---
 	  Control Group for SamSung Generic IO scheduler.
 
+config MQ_IOSCHED_ADIOS
+	tristate "Adaptive Deadline I/O scheduler"
+	default m
+	help
+	  The Adaptive Deadline I/O Scheduler (ADIOS) is a multi-queue I/O
+	  scheduler with learning-based adaptive latency control.
+
 config IOSCHED_BFQ
 	tristate "BFQ I/O scheduler"
 	---help---
