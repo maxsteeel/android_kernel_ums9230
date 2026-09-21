@@ -1896,7 +1896,7 @@ static int LZ4HC_compress_generic(LZ4HC_CCtx_internal *const ctx,
 
 int LZ4_sizeofStateHC(void)
 {
-	return (int)sizeof(LZ4_streamHC_t);
+	return (int)sizeof(LZ4_streamHC_t) + (16 * (LZ4_OPT_NUM + 3));
 }
 
 static size_t LZ4_streamHC_t_alignment(void)
@@ -2318,14 +2318,7 @@ static int LZ4HC_compress_optimal(LZ4HC_CCtx_internal *ctx,
 {
 	int retval = 0;
 #define TRAILING_LITERALS 3
-#if defined(LZ4HC_HEAPMODE) && LZ4HC_HEAPMODE == 1
-	LZ4HC_optimal_t *const opt = (LZ4HC_optimal_t *)ALLOC(
-		sizeof(LZ4HC_optimal_t) * (LZ4_OPT_NUM + TRAILING_LITERALS));
-#else
-	LZ4HC_optimal_t
-		opt[LZ4_OPT_NUM +
-		    TRAILING_LITERALS]; /* ~64 KB, which is a bit large for stack... */
-#endif
+	LZ4HC_optimal_t *const opt = (LZ4HC_optimal_t *)(((char*)ctx) + sizeof(LZ4_streamHC_t));
 
 	const BYTE *ip = (const BYTE *)source;
 	const BYTE *anchor = ip;
@@ -2731,10 +2724,6 @@ _dest_overflow:
 		goto _last_literals;
 	}
 _return_label:
-#if defined(LZ4HC_HEAPMODE) && LZ4HC_HEAPMODE == 1
-	if (opt)
-		FREEMEM(opt);
-#endif
 	return retval;
 }
 
