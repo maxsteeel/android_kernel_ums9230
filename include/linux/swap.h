@@ -425,6 +425,7 @@ int generic_swapfile_activate(struct swap_info_struct *, struct file *,
 		sector_t *);
 
 int kcompressd(void *p);
+extern int vm_kcompressd;
 
 /* linux/mm/swap_state.c */
 /* One swap address space for each 64M swap space */

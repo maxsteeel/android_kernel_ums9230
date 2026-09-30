@@ -4292,6 +4292,8 @@ int kswapd_run(int nid)
 		return ret;
 	}
 
+	printk(KERN_INFO "Kcompressd-Unofficial 0.5 by Masahito Suzuki (forked from Kcompressd by Qun-Wei Lin from MediaTek)");
+	spin_lock_init(&pgdat->kcompress_fifo_lock);
 	pgdat->kcompressd = kthread_create_on_node(kcompressd, pgdat, nid,
 			"kcompressd%d", nid);
 	if (IS_ERR(pgdat->kcompressd)) {

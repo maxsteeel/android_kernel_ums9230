@@ -193,30 +193,102 @@ bad_bmap:
 	goto out;
 }
 
-static bool swap_sched_async_compress(struct page *page)
+/*
+ * do_swapout() - Write a page to swap space
+ * @folio: The page to write out
+ *
+ * This function writes the page to swap space, either using zswap or
+ * synchronous write. It ensures that the page is unlocked and the
+ * reference count is decremented after the operation.
+ */
+static inline void do_swapout(struct page *page)
 {
-	struct swap_info_struct *sis;
+	struct writeback_control wbc = {
+		.sync_mode = WB_SYNC_NONE,
+		.nr_to_write = SWAP_CLUSTER_MAX,
+		.range_start = 0,
+		.range_end = LLONG_MAX,
+		.for_reclaim = 1,
+	};
+
+	if (frontswap_store(page) == 0) {
+		set_page_writeback(page);
+		unlock_page(page);
+		end_page_writeback(page);
+	} else {
+		__swap_writepage(page, &wbc, end_swap_bio_write); /* Implies unlock_page(page) */
+	}
+
+	/* Decrement the page reference count */
+	put_page(page);
+}
+
+/*
+ * kcompressd_store() - Off-load page compression to kcompressd
+ * @page: The folio to compress
+ *
+ * This function attempts to off-load the compression of the page to
+ * kcompressd. If kcompressd is not available or the page cannot be
+ * compressed, it falls back to synchronous write.
+ *
+ * Returns true if the page was successfully queued for compression,
+ * false otherwise.
+ */
+static bool kcompressd_store(struct page *page)
+{
 	pg_data_t *pgdat = NODE_DATA(numa_node_id());
+	unsigned int ret, sysctl_kcompressd = vm_kcompressd;
+	struct page *head = NULL;
+	struct swap_info_struct *sis;
+	unsigned long flags;
 
-	if (unlikely(!pgdat->kcompressd))
-		return false;
-
+	/* Only kswapd can use kcompressd */
 	if (!current_is_kswapd())
 		return false;
 
+	/* kcompressd must be enabled and running */
+	if (!sysctl_kcompressd || unlikely(!pgdat->kcompressd))
+		return false;
+
+	/* We can only off-load anon pages */
 	if (!PageAnon(page))
 		return false;
 
-	sis = page_swap_info(page);
-	if (READ_ONCE(sis->flags) & SWP_SYNCHRONOUS_IO) {
-		if (kfifo_avail(pgdat->kcompress_fifo) >= sizeof(page) &&
-			kfifo_in(pgdat->kcompress_fifo, &page, sizeof(page))) {
-			wake_up_interruptible(&pgdat->kcompressd_wait);
-			return true;
+	/* Swap device must be sync-efficient */
+	if ((sis = page_swap_info(page)) && !(READ_ONCE(sis->flags) & SWP_SYNCHRONOUS_IO))
+		return false;
+
+	/* If the kcompress_fifo is full, we must swap out the head
+	 * folio to make space for the new folio.
+	 */
+	spin_lock_irqsave(&pgdat->kcompress_fifo_lock, flags);
+	if (kfifo_len(pgdat->kcompress_fifo) >= sysctl_kcompressd * sizeof(page)) {
+		if (unlikely(!kfifo_out(pgdat->kcompress_fifo, &head, sizeof(page)))) {
+			spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock, flags);
+			return false;
 		}
 	}
 
-	return false;
+	/* Increment the page reference count to avoid it being freed */
+	get_page(page);
+
+	/* Enqueue the folio for compression */
+	ret = kfifo_in(pgdat->kcompress_fifo, &page, sizeof(page));
+	spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock, flags);
+	if (likely(ret))
+		/* We successfully enqueued the folio. wake up kcompressd */
+		wake_up_interruptible(&pgdat->kcompressd_wait);
+	else
+		/* Enqueue failed, so we must cancel the reference count */
+		put_page(page);
+
+	/* If we had to swap out the head page, do it now.
+	 * This will block until the page is written out.
+	 */
+	if (head)
+		do_swapout(head);
+
+	return ret;
 }
 
 /*
@@ -231,20 +303,21 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 		unlock_page(page);
 		goto out;
 	}
-	if (frontswap_store(page) == 0) {
-		set_page_writeback(page);
-		unlock_page(page);
-		end_page_writeback(page);
-		goto out;
-	}
 
 	/*
 	 * Compression within zswap and zram might block rmap, unmap
 	 * of both file and anon pages, try to do compression async
 	 * if possible
 	 */
-	if (swap_sched_async_compress(page))
+	if (kcompressd_store(page))
 		return 0;
+
+	if (frontswap_store(page) == 0) {
+		set_page_writeback(page);
+		unlock_page(page);
+		end_page_writeback(page);
+		goto out;
+	}
 
 	ret = __swap_writepage(page, wbc, end_swap_bio_write);
 out:
@@ -255,13 +328,7 @@ int kcompressd(void *p)
 {
 	pg_data_t *pgdat = (pg_data_t *)p;
 	struct page *page;
-	struct writeback_control wbc = {
-		.sync_mode = WB_SYNC_NONE,
-		.nr_to_write = SWAP_CLUSTER_MAX,
-		.range_start = 0,
-		.range_end = LLONG_MAX,
-		.for_reclaim = 1,
-	};
+	unsigned long flags;
 
 	/*
 	 * Tell the memory management that we're a "memory allocator",
@@ -282,9 +349,15 @@ int kcompressd(void *p)
 				!kfifo_is_empty(pgdat->kcompress_fifo));
 
 		while (!kfifo_is_empty(pgdat->kcompress_fifo)) {
-			if (kfifo_out(pgdat->kcompress_fifo, &page, sizeof(page))) {
-				__swap_writepage(page, &wbc, end_swap_bio_write);
-			}
+			bool got_page = false;
+
+			spin_lock_irqsave(&pgdat->kcompress_fifo_lock, flags);
+			if (kfifo_out(pgdat->kcompress_fifo, &page, sizeof(page)))
+				got_page = true;
+			spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock, flags);
+
+			if (got_page)
+				do_swapout(page);
 		}
 	}
 	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
