@@ -448,5 +448,6 @@
 432	common	fsmount				sys_fsmount
 433	common	fspick				sys_fspick
 434	common	pidfd_open			sys_pidfd_open
+439	common	faccessat2			sys_faccessat2
 435	common	clone3				sys_clone3
 440	common	process_madvise		sys_process_madvise
